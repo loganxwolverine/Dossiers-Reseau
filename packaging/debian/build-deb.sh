@@ -29,7 +29,7 @@ Architecture: amd64
 Installed-Size: $TAILLE
 Depends: libc6 (>= 2.39), libgtk-4-1 (>= 4.12), libadwaita-1-0 (>= 1.5), smbclient, cifs-utils, pkexec | policykit-1
 Maintainer: loganxwolverine <loganxwolverine@users.noreply.github.com>
-Homepage: https://github.com/loganxwolverine/NetFolders
+Homepage: https://github.com/loganxwolverine/Dossiers-Reseau
 Description: Mount and manage NAS network folders (SMB/CIFS)
  NetFolders is a GTK4/libadwaita application to mount the shared folders
  of a NAS (SMB/CIFS) without using a terminal: step-by-step wizard,

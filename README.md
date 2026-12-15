@@ -4,8 +4,8 @@
 
 **Mount your NAS folders on Linux as if they were local, without touching a terminal.**
 
-[![Build](https://github.com/loganxwolverine/NetFolders/actions/workflows/build.yml/badge.svg)](https://github.com/loganxwolverine/NetFolders/actions/workflows/build.yml)
-[![Latest release](https://img.shields.io/github/v/release/loganxwolverine/NetFolders?label=release)](https://github.com/loganxwolverine/NetFolders/releases/latest)
+[![Build](https://github.com/loganxwolverine/Dossiers-Reseau/actions/workflows/build.yml/badge.svg)](https://github.com/loganxwolverine/Dossiers-Reseau/actions/workflows/build.yml)
+[![Latest release](https://img.shields.io/github/v/release/loganxwolverine/Dossiers-Reseau?label=release)](https://github.com/loganxwolverine/Dossiers-Reseau/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/made%20with-Rust-orange.svg)
 ![GTK4 / libadwaita](https://img.shields.io/badge/UI-GTK4%20%2F%20libadwaita-4a86cf.svg)
@@ -58,7 +58,7 @@ NetFolders needs **GTK 4** and **libadwaita 1.5 or newer**.
 
 ## Installation
 
-Download the files from the **[latest release](https://github.com/loganxwolverine/NetFolders/releases/latest)**.
+Download the files from the **[latest release](https://github.com/loganxwolverine/Dossiers-Reseau/releases/latest)**.
 
 ### Debian, Ubuntu, Linux Mint
 
@@ -141,7 +141,7 @@ Or `./install.sh --compiler` to build and install in one go. On Bazzite, the bui
 
 ## Contributing
 
-Bug reports and ideas are welcome in the [issues](https://github.com/loganxwolverine/NetFolders/issues).
+Bug reports and ideas are welcome in the [issues](https://github.com/loganxwolverine/Dossiers-Reseau/issues).
 When reporting a problem, please mention your distribution and the exact error message.
 
 ## License

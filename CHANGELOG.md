@@ -3,7 +3,7 @@
 All notable changes to NetFolders are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.3.1] - 2026-12-15
 
 ### Fixed
 - Persistent folders: systemd automount is now armed right away (after creating,
@@ -13,6 +13,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (`x-systemd.idle-timeout=300`) and before suspend (`netfolders-sleep.service`),
   so a broken SMB session is replaced by a fresh one on next access instead of
   freezing the file manager.
+- Running the wizard again with the name of a folder that is already configured
+  is now refused (use "Edit"). Previously, a wrong password could delete the saved
+  credentials of the existing folder and break its automatic reconnection.
+- Packaging: links and the Arch `PKGBUILD` now point to the actual repository
+  (`loganxwolverine/Dossiers-Reseau`).
 
 ## [0.3.0] - 2026-11-02
 

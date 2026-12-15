@@ -226,6 +226,18 @@ fn do_mount(source: &str, dir: &Path, uid: u32, gid: u32, creds: &Credentials, p
     if mounts::is_mountpoint(dir) {
         return Err(format!("Un dossier est déjà monté sur {dir_s}."));
     }
+    // Ne jamais toucher à un dossier déjà configuré : son fichier d'identifiants
+    // serait réécrit, puis supprimé si le montage échouait (mauvais mot de passe),
+    // ce qui casserait la reconnexion automatique de l'entrée existante.
+    if fs::read_to_string(FSTAB)
+        .map(|t| mounts::parse_table(&t).iter().any(|(_, d, _, _)| Path::new(d) == dir))
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "Le dossier {dir_s} est déjà configuré sur cet ordinateur. \
+             Utilisez « Modifier » pour changer ses réglages, ou choisissez un autre nom."
+        ));
+    }
 
     let mut messages = Vec::new();
     let base_opts = format!("uid={uid},gid={gid},iocharset=utf8,file_mode=0644,dir_mode=0755");
@@ -273,22 +285,18 @@ fn do_mount(source: &str, dir: &Path, uid: u32, gid: u32, creds: &Credentials, p
     messages.push(format!("Monté sur {dir_s}."));
 
     if persist {
+        // (L'absence d'entrée pour ce dossier a été vérifiée plus haut.)
         let fstab = fs::read_to_string(FSTAB).map_err(|e| format!("Lecture de {FSTAB} impossible : {e}"))?;
-        let exists = mounts::parse_table(&fstab).iter().any(|(_, d, _, _)| Path::new(d) == dir);
-        if exists {
-            messages.push(format!("Une entrée pour ce dossier existe déjà dans {FSTAB} : elle n'a pas été modifiée."));
-        } else {
-            let line = fstab_line(source, &dir_s, &opts);
-            let _ = fs::copy(FSTAB, BACKUP);
-            let mut f = fs::OpenOptions::new()
-                .append(true)
-                .open(FSTAB)
-                .map_err(|e| format!("Écriture dans {FSTAB} impossible : {e}"))?;
-            let prefix = if fstab.is_empty() || fstab.ends_with('\n') { "" } else { "\n" };
-            f.write_all(format!("{prefix}{MARK}\n{line}").as_bytes())
-                .map_err(|e| e.to_string())?;
-            messages.push("Montage automatique au démarrage activé.".into());
-        }
+        let line = fstab_line(source, &dir_s, &opts);
+        let _ = fs::copy(FSTAB, BACKUP);
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(FSTAB)
+            .map_err(|e| format!("Écriture dans {FSTAB} impossible : {e}"))?;
+        let prefix = if fstab.is_empty() || fstab.ends_with('\n') { "" } else { "\n" };
+        f.write_all(format!("{prefix}{MARK}\n{line}").as_bytes())
+            .map_err(|e| e.to_string())?;
+        messages.push("Montage automatique au démarrage activé.".into());
         // Le montage ci-dessus a servi de test (adresse, identifiants) : on passe
         // maintenant la main à systemd, qui remontera le dossier à chaque accès.
         let _ = Command::new("systemctl").arg("daemon-reload").output();
