@@ -22,6 +22,17 @@ const BACKUP: &str = "/etc/fstab.netfolders.bak";
 const MARK: &str = "# Ajouté par NetFolders";
 /// Commentaire laissé par l'ancienne version (« monter-nas »).
 const OLD_MARK: &str = "# Ajouté par monter-nas";
+/// Options systemd ajoutées aux dossiers persistants :
+/// - automount : monté au premier accès, sans bloquer le démarrage ;
+/// - idle-timeout : démonté après 5 minutes sans utilisation, pour qu'une connexion
+///   cassée (NAS redémarré, réseau changé, veille) soit remplacée par une neuve
+///   au prochain accès au lieu de rester bloquée.
+const SYSTEMD_OPTS: &str =
+    "_netdev,nofail,x-systemd.automount,x-systemd.idle-timeout=300,x-systemd.mount-timeout=30";
+/// Service qui déconnecte les dossiers réseau avant la mise en veille.
+const SLEEP_SCRIPT: &str = "/etc/netfolders/before-sleep.sh";
+const SLEEP_UNIT_NAME: &str = "netfolders-sleep.service";
+const SLEEP_UNIT: &str = "/etc/systemd/system/netfolders-sleep.service";
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -267,11 +278,7 @@ fn do_mount(source: &str, dir: &Path, uid: u32, gid: u32, creds: &Credentials, p
         if exists {
             messages.push(format!("Une entrée pour ce dossier existe déjà dans {FSTAB} : elle n'a pas été modifiée."));
         } else {
-            let line = format!(
-                "{} {} cifs {opts},_netdev,nofail,x-systemd.automount,x-systemd.mount-timeout=30 0 0\n",
-                mounts::escape(source),
-                mounts::escape(&dir_s),
-            );
+            let line = fstab_line(source, &dir_s, &opts);
             let _ = fs::copy(FSTAB, BACKUP);
             let mut f = fs::OpenOptions::new()
                 .append(true)
@@ -280,11 +287,181 @@ fn do_mount(source: &str, dir: &Path, uid: u32, gid: u32, creds: &Credentials, p
             let prefix = if fstab.is_empty() || fstab.ends_with('\n') { "" } else { "\n" };
             f.write_all(format!("{prefix}{MARK}\n{line}").as_bytes())
                 .map_err(|e| e.to_string())?;
-            let _ = Command::new("systemctl").arg("daemon-reload").output();
             messages.push("Montage automatique au démarrage activé.".into());
         }
+        // Le montage ci-dessus a servi de test (adresse, identifiants) : on passe
+        // maintenant la main à systemd, qui remontera le dossier à chaque accès.
+        let _ = Command::new("systemctl").arg("daemon-reload").output();
+        if let Err(e) = hand_over_to_systemd(&dir_s) {
+            messages.push(e);
+        }
+        ensure_sleep_hook();
     }
     Ok(messages.join("\n"))
+}
+
+/// Ligne fstab d'un dossier persistant.
+fn fstab_line(source: &str, dir: &str, opts: &str) -> String {
+    format!("{} {} cifs {opts},{SYSTEMD_OPTS} 0 0\n", mounts::escape(source), mounts::escape(dir))
+}
+
+fn has_systemd() -> bool {
+    Path::new("/run/systemd/system").is_dir()
+}
+
+/// Options fstab actuelles du dossier, s'il y figure comme dossier réseau.
+fn fstab_options(dir: &Path) -> Option<String> {
+    let fstab = fs::read_to_string(FSTAB).ok()?;
+    mounts::parse_table(&fstab)
+        .into_iter()
+        .find(|(_, d, t, _)| Path::new(d) == dir && (t == "cifs" || t == "smb3"))
+        .map(|e| e.3)
+}
+
+fn uses_automount(opts: &str) -> bool {
+    opts.split(',').any(|o| o == "x-systemd.automount")
+}
+
+/// Remplace un montage manuel par l'automontage systemd déclaré dans fstab.
+///
+/// Sans cela, l'automontage n'était activé qu'au redémarrage suivant : si le NAS
+/// ou le réseau coupait d'ici là, plus rien ne remontait le dossier.
+/// En cas d'échec, le montage manuel est conservé (le dossier reste accessible).
+fn hand_over_to_systemd(dir: &str) -> Result<(), String> {
+    let path = Path::new(dir);
+    if !has_systemd() || !fstab_options(path).is_some_and(|o| uses_automount(&o)) {
+        return Ok(());
+    }
+    let Some(unit) = systemd_unit(dir, "automount") else {
+        return Ok(());
+    };
+    if Command::new("systemctl").args(["is-active", "--quiet", &unit]).status().is_ok_and(|s| s.success()) {
+        // Déjà armé (par ex. dossier remonté par systemd lui-même) : rien à faire.
+        return Ok(());
+    }
+    // systemd refuse d'armer l'automontage sur un dossier déjà monté.
+    if mounts::is_cifs_mounted(path) {
+        let out = Command::new("umount").arg(dir).env("LC_ALL", "C").output();
+        if !out.is_ok_and(|o| o.status.success()) {
+            return Err("La reconnexion automatique sera active au prochain démarrage.".into());
+        }
+    }
+    let started = Command::new("systemctl").args(["start", &unit]).output().is_ok_and(|o| o.status.success());
+    if started {
+        // Premier accès : déclenche le montage et vérifie qu'il fonctionne.
+        let _ = fs::read_dir(path).map(|mut d| d.next());
+        if mounts::is_cifs_mounted(path) {
+            return Ok(());
+        }
+        // Ne pas laisser un automontage qui échoue : retour au montage manuel.
+        let _ = Command::new("systemctl").args(["stop", &unit]).output();
+    }
+    let _ = Command::new("mount").arg(dir).env("LC_ALL", "C").output();
+    Err("La reconnexion automatique n'a pas pu être activée tout de suite : \
+         elle le sera au prochain démarrage."
+        .into())
+}
+
+/// Réarme l'automontage d'un dossier persistant (après une déconnexion manuelle
+/// ou une restauration), pour qu'il se reconnecte au prochain accès.
+fn rearm_automount(dir: &str) {
+    if !has_systemd() || !fstab_options(Path::new(dir)).is_some_and(|o| uses_automount(&o)) {
+        return;
+    }
+    if let Some(unit) = systemd_unit(dir, "automount") {
+        let _ = Command::new("systemctl").args(["start", &unit]).output();
+    }
+}
+
+/// Script exécuté avant la mise en veille : démonte les dossiers réseau gérés par
+/// l'automontage systemd. Au réveil, le premier accès crée une connexion neuve,
+/// au lieu de réutiliser une session SMB cassée par la veille (dossier figé,
+/// « Host is down »). Un dossier en cours d'utilisation n'est pas touché.
+const SLEEP_SCRIPT_CONTENT: &str = r#"#!/bin/sh
+# Généré par NetFolders : ne pas modifier (réécrit à chaque ajout de dossier).
+# Avant la mise en veille, déconnecte les dossiers réseau en automontage :
+# ils seront reconnectés proprement au premier accès après le réveil.
+awk '$1 !~ /^#/ && ($3 == "cifs" || $3 == "smb3") && $4 ~ /(^|,)x-systemd\.automount(,|$)/ { print $2 }' /etc/fstab |
+while IFS= read -r dir; do
+    dir=$(printf '%b' "$dir")
+    # Seulement si un partage est réellement monté (et pas l'automontage seul).
+    if findmnt -n -t cifs,smb3 -M "$dir" > /dev/null 2>&1; then
+        timeout 10 umount "$dir" > /dev/null 2>&1 || true
+    fi
+done
+exit 0
+"#;
+
+const SLEEP_UNIT_CONTENT: &str = "[Unit]
+Description=NetFolders : déconnecte les dossiers réseau avant la mise en veille
+Before=sleep.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /etc/netfolders/before-sleep.sh
+TimeoutStartSec=30
+
+[Install]
+WantedBy=sleep.target
+";
+
+/// Installe (ou met à jour) le service de mise en veille. Sans effet bloquant :
+/// un échec ici n'empêche pas le dossier de fonctionner.
+fn ensure_sleep_hook() {
+    if !has_systemd() {
+        return;
+    }
+    let script_dir = Path::new(SLEEP_SCRIPT).parent().expect("parent");
+    if fs::DirBuilder::new().recursive(true).mode(0o755).create(script_dir).is_err() {
+        return;
+    }
+    let write = |path: &str, content: &str, mode: u32| -> bool {
+        if fs::read_to_string(path).is_ok_and(|c| c == content) {
+            return true;
+        }
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .open(path)
+            .and_then(|mut f| f.write_all(content.as_bytes()))
+            .is_ok()
+    };
+    if write(SLEEP_SCRIPT, SLEEP_SCRIPT_CONTENT, 0o755) && write(SLEEP_UNIT, SLEEP_UNIT_CONTENT, 0o644) {
+        let _ = Command::new("systemctl").arg("daemon-reload").output();
+        let _ = Command::new("systemctl").args(["enable", SLEEP_UNIT_NAME]).output();
+    }
+}
+
+/// Un dossier réseau de fstab utilise-t-il l'automontage ?
+fn any_automount_entry() -> bool {
+    let fstab = fs::read_to_string(FSTAB).unwrap_or_default();
+    mounts::parse_table(&fstab)
+        .iter()
+        .any(|(_, _, t, o)| (t == "cifs" || t == "smb3") && uses_automount(o))
+}
+
+/// Réinstalle le service de mise en veille si un dossier en a besoin
+/// (après une restauration de l'ancienne configuration).
+fn ensure_sleep_hook_if_used() {
+    if any_automount_entry() {
+        ensure_sleep_hook();
+    }
+}
+
+/// Retire le service de mise en veille quand plus aucun dossier ne l'utilise.
+fn remove_sleep_hook_if_unused() {
+    if !Path::new(SLEEP_UNIT).exists() {
+        return;
+    }
+    if !any_automount_entry() {
+        let _ = Command::new("systemctl").args(["disable", SLEEP_UNIT_NAME]).output();
+        let _ = fs::remove_file(SLEEP_UNIT);
+        let _ = fs::remove_file(SLEEP_SCRIPT);
+        let _ = fs::remove_dir(Path::new(SLEEP_SCRIPT).parent().expect("parent"));
+        let _ = Command::new("systemctl").arg("daemon-reload").output();
+    }
 }
 
 fn systemd_unit(dir: &str, suffix: &str) -> Option<String> {
@@ -363,7 +540,12 @@ fn do_unmount(dir: &Path, forget: bool) -> Result<String, String> {
                 let _ = fs::remove_file(p);
             }
             let _ = Command::new("systemctl").arg("daemon-reload").output();
+            remove_sleep_hook_if_unused();
         }
+    } else {
+        // « Déconnecter » un dossier persistant : il doit se reconnecter à la
+        // prochaine ouverture, même si l'automontage n'était pas encore armé.
+        rearm_automount(&dir_s);
     }
     Ok("Dossier réseau déconnecté.".into())
 }
@@ -449,9 +631,18 @@ fn do_modify(
                 let _ = write_secret(p, c);
             }
             let _ = Command::new("systemctl").arg("daemon-reload").output();
-            if was_mounted {
+            let old_dir_s = old_dir.to_string_lossy();
+            if fstab_options(old_dir).is_some_and(|o| uses_automount(&o)) && has_systemd() {
+                // L'ancien dossier était persistant : on réarme son automontage
+                // (do_unmount l'avait arrêté) puis on le déclenche.
+                rearm_automount(&old_dir_s);
+                if was_mounted {
+                    let _ = fs::read_dir(old_dir).map(|mut d| d.next());
+                }
+            } else if was_mounted {
                 let _ = Command::new("mount").arg(old_dir).output();
             }
+            ensure_sleep_hook_if_used();
             let mut msg = format!("{e}\n\nAucune modification n'a été appliquée : l'ancienne configuration a été restaurée.");
             if was_mounted && !mounts::is_cifs_mounted(old_dir) {
                 msg.push_str(" L'ancien dossier n'a cependant pas pu être reconnecté.");
@@ -502,5 +693,24 @@ mod tests {
     #[test]
     fn cred_file_name() {
         assert_eq!(cred_file_for("/home/paul/Mes Photos"), Path::new("/etc/samba/credentials/home-paul-Mes-Photos.cred"));
+    }
+
+    #[test]
+    fn persistent_line_has_automount_and_idle_timeout() {
+        let line = fstab_line("//nas/Mes Photos", "/home/paul/Mes Photos", "guest,uid=1000");
+        assert_eq!(
+            line,
+            "//nas/Mes\\040Photos /home/paul/Mes\\040Photos cifs guest,uid=1000,_netdev,nofail,\
+             x-systemd.automount,x-systemd.idle-timeout=300,x-systemd.mount-timeout=30 0 0\n"
+        );
+        let entry = &mounts::parse_table(&line)[0];
+        assert!(uses_automount(&entry.3));
+    }
+
+    #[test]
+    fn automount_option_detection() {
+        assert!(uses_automount("credentials=/x,x-systemd.automount,nofail"));
+        assert!(!uses_automount("credentials=/x,x-systemd.automount-timeout=5"));
+        assert!(!uses_automount("defaults"));
     }
 }
