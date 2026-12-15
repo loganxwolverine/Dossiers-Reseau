@@ -156,6 +156,14 @@ fn prepare_local_dir(dir: &Path) -> Result<(), (&'static str, String)> {
             "Un dossier réseau est déjà monté à cet emplacement. Choisissez un autre nom.".into(),
         ));
     }
+    if mounts::list().iter().any(|m| m.mount_dir == dir) {
+        return Err((
+            "Dossier déjà configuré",
+            "Un dossier réseau utilise déjà ce nom (il apparaît dans la liste de l'écran d'accueil). \
+             Utilisez « Modifier » pour changer ses réglages, ou choisissez un autre nom."
+                .into(),
+        ));
+    }
     if dir.exists() && !dir.is_dir() {
         return Err(("Nom déjà pris", "Un fichier porte déjà ce nom à cet emplacement.".into()));
     }
